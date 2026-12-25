@@ -1,0 +1,1679 @@
+#!/bin/bash
+# fila-pesada — fila única de processos pesados (teste, build, lint) do Mac,
+# com admissão por memória medida. Compatível com o bash 3.2 do macOS.
+#
+# Uso: fila-pesada [--classe leve|suite|pesada] [--finalidade "texto"]
+#        [--alternativa "comando mais leve" --alternativa-classe leve|suite|pesada]
+#        [--forcar "o que o owner disse"] <comando...>
+#      fila-pesada aguardar N | forcar N "o que o owner disse" | resultado N
+#        | cancelar N | status
+#
+# FORÇAR é só do owner: use quando ele mandar naquele caso, nunca para furar a
+# espera por conta própria. O pedido roda sem esperar memória, pressão, perfil,
+# ordem, limite, mesmo repositório nem a trava antiga, avisa o risco e segue. Não
+# encerra nada, não mexe em trava alheia e conta na reserva dos outros. Roda o
+# comando principal, nunca a alternativa.
+#
+# Todo pedido vira um bilhete durável; um supervisor desacoplado da sessão espera
+# a vez e executa. A chamada só acompanha: cortá-la não cancela o bilhete.
+# O comando roda sem terminal (stdin vazio). stdout e stderr são guardados e
+# devolvidos cada um no seu canal (a intercalação entre eles se perde).
+#
+# Pedidos só se juntam com o mesmo comando, diretório, classe e ambiente.
+# Comando com cara de segredo não vai para o disco: passa ao supervisor por pipe
+# e, se ele morrer, precisa ser reenviado.
+# Supervisor morto durante a execução: a vaga e a reserva continuam enquanto o
+# grupo tiver processo vivo; "cancelar N" encerra o grupo.
+# Limite: supervisor morto na espera é marcado por outro supervisor vivo ou pela
+# próxima chamada; sem nenhum dos dois, nada acontece nem avisa até lá.
+# No perfil remoto, dois simultâneos nunca são do mesmo repositório se um for
+# suite ou pesada, e nunca há duas pesadas.
+#
+# Saída: a do comando; 75 = CONTINUA na fila, use "aguardar N" (nunca reenvie);
+# 125 cancelado; 70 interrompido; 69 precisa reenviar; 66 bilhete inexistente;
+# 64 uso errado.
+#
+# Na entrada diz se cabe agora, se cabe quando os testes terminarem ou se é grande
+# demais; neste caso sugere o que o owner pode fechar. A fila nunca fecha nada.
+# A alternativa só roda se o principal não couber e ela couber.
+# Custo, nesta ordem: histórico do mesmo comando; histórico da mesma ferramenta
+# (repositório, diretório, workers, config e alvo ou tudo); custo inicial da
+# classe. Histórico = maior pico x 1,2. Baixar o inicial exige 3 execuções com
+# status 0 (falha cedo tem pico baixo e não conta); subir exige 3 de qualquer
+# status abaixo de 128. O pico de uma falha nunca reduz o máximo.
+#
+# pressure_level 2 só admite classe leve e sem outro nosso rodando; acima, nada.
+#
+# Ordem de chegada vale entre quem cabe na memória: se quem está na frente está
+# parado só por memória, o próximo que couber passa. No perfil remoto, depois de
+# 10 min esperando nele, a vez fica guardada por 15 min, liberada por 15, e alterna.
+#
+# Ambiente: FILA_ACOMPANHAR_SEG (540), FILA_SAIDA_MAX_KB (1024), FILA_POLL_SEG (5),
+# FILA_AMOSTRA_SEG (3), FILA_MAX_SIMULTANEOS (só reduz o limite do perfil),
+# FILA_DIR (estado). Simulação (só com FILA_DIR fora do padrão): FILA_SIM_DIR com
+# os arquivos disponivel_mb, pressao, ocioso_seg, ps, arvore_mb, antifome_seg,
+# guarda_seg, trava_seg, testes_mb, apps_ps e apps_top; FILA_ORCA_CMD troca o orca usado nos avisos.
+set -u
+DIR_PADRAO="$HOME/.local/state/fila-pesada"
+DIR="${FILA_DIR:-$DIR_PADRAO}"
+TRAVA_ANTIGA="$DIR/trava-antiga"
+SIM=""
+if [ -n "${FILA_SIM_DIR:-}" ]; then
+  if [ "$DIR" != "$DIR_PADRAO" ]; then
+    SIM="$FILA_SIM_DIR"
+    TRAVA_ANTIGA="${FILA_TRAVA_ANTIGA:-$DIR/trava-antiga}"
+  else
+    echo "fila-pesada: FILA_SIM_DIR ignorado na fila real (defina FILA_DIR)" >&2
+  fi
+fi
+
+MARGEM_MB=1024
+OCIOSO_REMOTO_SEG=600
+CEDER_SEG=20
+ANTIFOME_SEG=600
+GUARDA_SEG=900
+RETENCAO_SEG=$(( 7 * 86400 ))
+AMOSTRA_VALE_SEG=15
+ACOMPANHAR_SEG="${FILA_ACOMPANHAR_SEG:-540}"
+SAIDA_MAX_KB="${FILA_SAIDA_MAX_KB:-1024}"
+POLL_SEG="${FILA_POLL_SEG:-5}"
+AMOSTRA_SEG="${FILA_AMOSTRA_SEG:-3}"
+REGISTRO="$DIR/registro.tsv"
+uso() {
+  echo "uso: fila-pesada [--classe C] [--finalidade TXT] [--alternativa CMD --alternativa-classe C] [--forcar DITO] <comando...> | aguardar N | forcar N DITO | resultado N | cancelar N | status" >&2
+  exit 64
+}
+
+# ---------- medições ----------
+
+sim_ou() { # arquivo de simulação, se existir
+  [ -n "$SIM" ] && [ -f "$SIM/$1" ] && cat "$SIM/$1"
+}
+
+disponivel_mb() {
+  sim_ou disponivel_mb && return
+  vm_stat | LC_ALL=C awk '
+    /page size of/ { for (i = 1; i <= NF; i++) if ($i == "of") tam = $(i+1) }
+    /^Pages free|^File-backed pages|^Pages purgeable/ { v = $NF; sub(/\./, "", v); soma += v }
+    END { printf "%d\n", soma * tam / 1048576 }'
+}
+
+pressao() {
+  sim_ou pressao && return
+  sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo 9
+}
+
+ocioso_seg() {
+  sim_ou ocioso_seg && return
+  ioreg -c IOHIDSystem 2>/dev/null | LC_ALL=C awk '
+    /"HIDIdleTime"/ { printf "%d\n", $NF / 1000000000; achou = 1; exit }
+    END { if (!achou) print 0 }'
+}
+
+definir_perfil() { # PERFIL, LIMITE, OCIOSO
+  OCIOSO=$(ocioso_seg)
+  if [ "${OCIOSO:-0}" -ge "$OCIOSO_REMOTO_SEG" ]; then
+    PERFIL=remoto; LIMITE=2
+  else
+    PERFIL=local; LIMITE=1
+  fi
+  case "${FILA_MAX_SIMULTANEOS:-}" in
+    ''|*[!0-9]*|0) ;;
+    *) [ "$FILA_MAX_SIMULTANEOS" -lt "$LIMITE" ] && LIMITE="$FILA_MAX_SIMULTANEOS" ;;
+  esac
+}
+
+ps_tudo() { LC_ALL=C ps -axww -o pid=,ppid=,pgid=,args=; }
+
+# pids da árvore de um comando: grupo $1 mais descendentes dele.
+pids_da_arvore() {
+  ps_tudo | LC_ALL=C awk -v raiz="$1" '
+    { pai[$1] = $2; grupo[$1] = $3 }
+    END {
+      for (p in pai) {
+        x = p; n = 0
+        while (x > 1 && n++ < 64) {
+          if (x == raiz || grupo[x] == raiz) { print p; break }
+          x = pai[x]
+        }
+      }
+    }'
+}
+
+# Memória (coluna mem do top) da árvore, em MB.
+arvore_mb() {
+  if [ -n "$SIM" ] && [ -f "$SIM/arvore_mb" ]; then cat "$SIM/arvore_mb"; return; fi
+  local pids
+  pids=$(pids_da_arvore "$1" | tr '\n' ' ')
+  [ -n "$pids" ] || { echo 0; return; }
+  top -l 1 -stats pid,mem 2>/dev/null | LC_ALL=C awk -v lista="$pids" '
+    BEGIN { n = split(lista, a, " "); for (i = 1; i <= n; i++) quero[a[i]] = 1 }
+    $1 ~ /^[0-9]+$/ && ($1 in quero) {
+      v = $2; sub(/[+-]$/, "", v); u = substr(v, length(v)); v += 0
+      if (u == "G") v *= 1024; else if (u == "K") v /= 1024
+      else if (u == "B") v /= 1048576
+      soma += v
+    }
+    END { printf "%d\n", soma + 0.999 }'
+}
+
+# Amostra que o supervisor do bilhete gravou há pouco, em AMOSTRA. Poupa um top
+# (cerca de 1 s, sob a trava) e só serve para manter na espera: o trabalho pode
+# ter soltado memória depois dela, então admitir exige medir na hora.
+amostra_recente() { # bilhete
+  local em
+  AMOSTRA=""
+  em=$(/usr/bin/stat -f %m "$1/uso" 2>/dev/null)
+  [ -n "$em" ] && [ $(( $(date +%s) - em )) -le $AMOSTRA_VALE_SEG ] || return 1
+  { read -r AMOSTRA < "$1/uso"; } 2>/dev/null
+  [ -n "$AMOSTRA" ]
+}
+
+ancestrais() { # pids dos ancestrais deste processo (inclui ele)
+  ps_tudo | LC_ALL=C awk -v eu="$$" '
+    { pai[$1] = $2 }
+    END { x = eu; n = 0; while (x > 1 && n++ < 64) { printf "%s ", x; x = pai[x] } }'
+}
+
+# Teste/build/lint rodando fora da fila. Olha o PROGRAMA executado, nunca o texto
+# solto dos argumentos, e ignora servidores MCP (prisma mcp, eslint --mcp...).
+# $1 = raízes a ignorar (grupos/pids dos nossos), $2 = pids ancestrais.
+pesados_de_fora() {
+  { if [ -n "$SIM" ]; then sim_ou ps; else ps_tudo; fi; } |
+  LC_ALL=C awk -v nossos="$1" -v anc="$2" '
+    function base(t) { sub(/.*\//, "", t); sub(/^-/, "", t); return t }
+    function nome(t) { t = base(t); sub(/\.(js|cjs|mjs)$/, "", t); sub(/@[0-9].*$/, "", t); return t }
+    function pacote(t) { if (!sub(/.*\/node_modules\//, "", t)) t = base(t); return t }
+    function pesado(   a, i, p, prog, prox, k, embrulho) {
+      a = base($4)
+      if ($0 ~ /node \((vitest|jest)/) return 1
+      if (a == "java") return ($0 ~ /GradleWorkerMain|GradleWrapperMain/)
+      i = 4
+      if (a == "node" || a == "deno") {
+        i = 5
+        while (i <= NF && $i ~ /^-/) {
+          if ($i ~ /^(-e|-p|--eval|--print)$/) return 0
+          if ($i == "--test") return 1
+          if ($i ~ /^(-r|--require|--import|--loader|--experimental-loader|--conditions|-C)$/) i++
+          i++
+        }
+      }
+      if (i > NF) return 0
+      prog = $i; p = nome(prog)
+      if (p ~ /^(npm|npm-cli|npx|npx-cli|pnpm|yarn|bun|bunx)$/) {
+        i++
+        while (i <= NF && ($i ~ /^-/ || $i ~ /^(exec|x|run|dlx)$/)) i++
+        if (i > NF) return 0
+        prog = $i; p = nome(prog); embrulho = 1
+      }
+      if (pacote(prog) ~ /(^|[\/@_-])mcp([\/_.-]|$)/) return 0
+      for (k = i + 1; k <= NF; k++) if ($k == "--mcp") return 0
+      prox = (i < NF) ? $(i+1) : ""
+      if (embrulho && prog ~ /^(test|build|lint|typecheck|type-check)(:|$)/) return (prog !~ /watch/)
+      if (p ~ /^(jest|vitest|karma|eslint|webpack|gradle|gradlew)$/) return 1
+      if (prog ~ /\/(jest-worker|jest-cli|jest|vitest)\//) return 1
+      if (prox ~ /^(mcp|run-mcp-server)$/) return 0
+      if (p == "tsc" || p == "tsgo") return ($0 !~ / (--watch|-w)( |$)/)
+      if (p == "ng") return (prox ~ /^(build|test|lint)$/)
+      if (p == "nest" || p == "next" || p == "vite") return (prox == "build")
+      if (p == "playwright") return (prox == "test")
+      if (p == "docker") return (prox == "build" || prox == "buildx")
+      if (p == "prisma") return (prox == "generate")
+      if (p == "esbuild") return ($0 ~ / --bundle/)
+      return 0
+    }
+    BEGIN {
+      n = split(nossos, v, " "); for (j = 1; j <= n; j++) meu[v[j]] = 1
+      n = split(anc, v, " "); for (j = 1; j <= n; j++) acima[v[j]] = 1
+    }
+    { pai[$1] = $2; grupo[$1] = $3; if (pesado()) achado[$1] = 1 }
+    END {
+      for (p in achado) {
+        if (p in acima) continue
+        x = p; n = 0; nosso = 0
+        while (x > 1 && n++ < 64) {
+          if ((x in meu) || (grupo[x] in meu)) { nosso = 1; break }
+          x = pai[x]
+        }
+        if (!nosso) printf "%s ", p
+      }
+    }'
+}
+
+# ---------- bilhetes ----------
+
+PY=/usr/bin/python3
+[ -x "$PY" ] || PY=python3
+CARGA=() # comando com segredo: só em memória
+
+preparar_estado() {
+  mkdir -p "$DIR/bilhetes"
+  chmod 700 "$DIR"
+  [ -s "$DIR/sal" ] || head -c 32 /dev/urandom | shasum -a 256 > "$DIR/sal"
+}
+
+# Hash salgado do ambiente, sem o que muda a cada chamada.
+hash_ambiente() {
+  /usr/bin/env -0 | "$PY" -I -c '
+import hashlib, sys
+h = hashlib.sha256(open(sys.argv[1], "rb").read())
+for e in sorted(sys.stdin.buffer.read().split(b"\0")):
+    k = e.split(b"=", 1)[0]
+    if k in (b"_", b"SHLVL", b"OLDPWD", b"FILA_ACOMPANHAR_SEG") or k.startswith((b"ORCA_", b"CLAUDE")):
+        continue
+    h.update(e + b"\0")
+print(h.hexdigest())
+' "$DIR/sal"
+}
+
+# Espera a trava do descritor 9 num flock bloqueante, que dorme. O `lockf` do
+# macOS, com descritor, gira em flock sem bloqueio e tira CPU de quem está com a
+# trava. É o mesmo flock: exclui também os supervisores antigos, que usam lockf.
+# Sai 0 com a trava, 75 no prazo, outro valor em erro.
+esperar_trava() { # segundos
+  PERL5OPT='' PERL5LIB='' /usr/bin/perl -e 'use Fcntl ":flock"; $SIG{ALRM} = sub { exit 75 }; alarm shift; open(F, ">&=", 9) or exit 74; flock(F, LOCK_EX) or exit 74' "$1"
+}
+
+travar() {
+  local st prazo=60 pausa=1
+  [ -z "$SIM" ] || [ ! -f "$SIM/trava_seg" ] || prazo=$(cat "$SIM/trava_seg")
+  while :; do
+    # sem o descritor aberto não se trava nada: um 9 herdado seria outro arquivo
+    if exec 9>>"$DIR/mutex"; then esperar_trava "$prazo"; st=$?; else st=74; fi
+    case "$st" in
+      0) return 0 ;;
+      75) echo "fila-pesada: mutex ocupado há ${prazo}s em $DIR, tentando de novo" >&2 ;;
+      129|130|131|143) ;; # a espera levou um sinal; o trap, se houver, já rodou
+      *) echo "fila-pesada: erro $st ao travar $DIR/mutex, nova tentativa em ${pausa}s" >&2
+         sleep "$pausa"
+         pausa=$(( pausa < 32 ? pausa * 2 : 60 )) ;;
+    esac
+  done
+}
+destravar() { exec 9>&-; }
+
+inicio_de() { # horário de início do processo; vazio se morto ou zumbi
+  LC_ALL=C ps -o stat=,lstart= -p "$1" 2>/dev/null |
+    LC_ALL=C awk '$1 !~ /^Z/ { $1 = ""; sub(/^ +/, ""); print }'
+}
+
+le() { cat "$1" 2>/dev/null; }
+grava() { printf '%s\n' "$2" > "$1.tmp.$$" && mv "$1.tmp.$$" "$1"; }
+bilhete() { printf '%s/bilhetes/%08d' "$DIR" "$((10#$1))"; }
+numero() { local n=${1##*/}; echo "$((10#$n))"; }
+sup_pid() { head -n 1 "$1/sup" 2>/dev/null; }
+
+sup_vivo() {
+  local pid ini
+  { read -r pid && read -r ini; } < "$1/sup" 2>/dev/null || return 1
+  [ -n "$ini" ] && [ "$(inicio_de "$pid")" = "$ini" ]
+}
+
+# Leitura do estado sem criar processo (resultado em E): há centenas de bilhetes
+# encerrados, e um cat por bilhete em cada passada segurava a trava por segundos.
+ler_estado() { E=""; { read -r E < "$1/estado"; } 2>/dev/null; }
+
+bilhetes() {
+  local b
+  for b in "$DIR"/bilhetes/*; do
+    [ -f "$b/estado" ] && echo "$b"
+  done
+}
+
+# Membros vivos do grupo $1: "pid início(epoch)".
+membros_do_grupo() {
+  LC_ALL=C ps -axo pid=,pgid=,etime=,stat= | LC_ALL=C awk -v g="$1" -v agora="$(date +%s)" '
+    $2 == g && $4 !~ /^Z/ {
+      t = $3; d = 0
+      if (split(t, x, "-") == 2) { d = x[1]; t = x[2] }
+      n = split(t, y, ":"); s = 0
+      for (i = 1; i <= n; i++) s = s * 60 + y[i]
+      print $1, agora - d * 86400 - s
+    }'
+}
+
+# O grupo $2 (membros) é o do bilhete? É se algum membro nasceu entre o início e
+# $3, ou já era conhecido (protege contra pgid reaproveitado).
+grupo_do_bilhete() { # bilhete membros até
+  local ini conhecidos
+  ini=$(le "$1/inicio") || return 1
+  conhecidos=$(le "$1/membros" | tr '\n' ' ')
+  printf '%s\n' "$2" | LC_ALL=C awk -v ini="$ini" -v visto="$3" -v c="$conhecidos" '
+    BEGIN { n = split(c, v, " "); for (i = 1; i < n; i += 2) k[v[i]] = v[i+1] }
+    $2 >= ini - 2 && $2 <= visto + 2 { ok = 1 }
+    ($1 in k) && ($2 - k[$1]) * ($2 - k[$1]) <= 4 { ok = 1 }
+    END { exit !ok }'
+}
+
+# Supervisor morto: o grupo do trabalho ainda está vivo e é o nosso? A janela vai
+# até a morte percebida.
+grupo_orfao() { # bilhete
+  local b="$1" g m visto
+  g=$(le "$b/pgid") || return 1
+  m=$(membros_do_grupo "$g")
+  [ -n "$m" ] || return 1
+  visto=$(le "$b/visto") || { visto=$(date +%s); grava "$b/visto" "$visto"; }
+  grupo_do_bilhete "$b" "$m" "$visto" || return 1
+  grava "$b/membros" "$m"
+}
+
+# Esta chamada veio de dentro do trabalho de FILA_PESADA_JOB? Vale o grupo do
+# bilhete (o próprio processo ou um ancestral nele), com o supervisor vivo ou não.
+aninhada() {
+  local b="${FILA_PESADA_JOB:-}" g m
+  [ -n "$b" ] && [ "$(le "$b/estado")" = rodando ] || return 1
+  g=$(le "$b/pgid") || return 1
+  m=$(membros_do_grupo "$g")
+  printf '%s\n' "$m" | LC_ALL=C awk -v linha="$(ancestrais)" '
+    BEGIN { n = split(linha, v, " "); for (i = 1; i <= n; i++) acima[v[i]] = 1 }
+    $1 in acima { ok = 1 }
+    END { exit !ok }' || return 1
+  grupo_do_bilhete "$b" "$m" "$(le "$b/visto" || date +%s)"
+}
+
+# Bilhetes no estado $1 que contam: supervisor vivo ou, rodando, grupo órfão vivo.
+em_estado() {
+  local b
+  for b in $(bilhetes); do
+    ler_estado "$b"
+    [ "$E" = "$1" ] || continue
+    sup_vivo "$b" || { [ "$1" = rodando ] && grupo_orfao "$b"; } || continue
+    echo "$b"
+  done
+}
+
+passaram() { le "$1/passou" || echo 0; }
+
+resumo() {
+  local f="" c="" w="" t="" n=${1##*/}
+  [ -f "$1/forcado" ] && f=" FORÇADO"
+  { IFS= read -r c < "$1/classe"; } 2>/dev/null
+  { IFS= read -r w < "$1/worktree"; } 2>/dev/null
+  { IFS= read -r t < "$1/txt"; } 2>/dev/null
+  echo "#$((10#$n))$f $c [$w] $t"
+}
+
+# Há alguém acompanhando o bilhete agora?
+acompanhado() {
+  local f
+  for f in "$1"/acompanha.*; do
+    [ -f "$f" ] || continue
+    [ "$(inicio_de "${f##*.}")" = "$(cat "$f")" ] && return 0
+    rm -f "$f"
+  done
+  return 1
+}
+
+# Identidade do repositório, igual em todos os worktrees dele.
+repo_de() { # cwd worktree
+  local d
+  d=$(git -C "$1" rev-parse --git-common-dir 2>/dev/null) || { echo "$2"; return; }
+  (cd "$1" && cd "$d" && pwd -P)
+}
+commit_de() { git -C "$1" rev-parse --short HEAD 2>/dev/null || echo -; }
+
+# Endereço Orca de quem pediu, quando identificável.
+origem_atual() {
+  if [ -n "${ORCA_AGENT_SESSION_ID:-}" ]; then
+    echo "orca_session_id:$ORCA_AGENT_SESSION_ID"
+  else
+    case "${ORCA_TERMINAL_HANDLE:-}" in term_*) echo "$ORCA_TERMINAL_HANDLE" ;; esac
+  fi
+}
+
+anotar_origem() {
+  local o
+  o=$(origem_atual)
+  [ -n "$o" ] || return 0
+  grep -qx -- "$o" "$1/origem" 2>/dev/null || echo "$o" >> "$1/origem"
+}
+
+# Aviso de melhor esforço pelo Orca. Nunca muda o resultado do bilhete.
+avisar() { # bilhete texto
+  local b="$1" orca o p i res="sem destino"
+  if [ -n "$SIM" ]; then
+    orca="${FILA_ORCA_CMD:-}"
+  else
+    orca="${FILA_ORCA_CMD:-${ORCA_CLI_COMMAND:-orca}}"
+  fi
+  if [ -n "$orca" ] && [ -s "$b/origem" ]; then
+    while read -r o; do
+      "$orca" orchestration send --from "$o" --to "$o" --type status \
+        --subject "fila-pesada: pedido $(numero "$b")" --body "$2" </dev/null >/dev/null 2>&1 9>&- &
+      p=$!; i=0
+      while kill -0 $p 2>/dev/null && [ $i -lt 100 ]; do sleep 0.2; i=$((i + 1)); done
+      kill $p 2>/dev/null
+      if wait $p 2>/dev/null; then res=enviado; else res=falhou; fi
+    done < "$b/origem"
+  fi
+  grava "$b/aviso" "$res" 2>/dev/null
+}
+
+# ---------- trava da fila antiga ----------
+
+antiga_existe() { [ -d "$(dirname "$TRAVA_ANTIGA")" ]; }
+
+antiga_dono() { cat "$TRAVA_ANTIGA/pid" 2>/dev/null; }
+
+antiga_remover() {
+  rm -f "$TRAVA_ANTIGA/pid" "$TRAVA_ANTIGA/cmd"
+  rmdir "$TRAVA_ANTIGA" 2>/dev/null
+}
+
+pid_e_nosso() { # o pid é dono de alguma entrada em execução?
+  local b
+  for b in $(em_estado rodando); do
+    [ "$(sup_pid "$b")" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# Retorna 0 se a trava antiga está com outro (não nosso, não ancestral).
+antiga_ocupada() { # $1 = ancestrais
+  antiga_existe && [ -d "$TRAVA_ANTIGA" ] || return 1
+  local dono
+  dono=$(antiga_dono)
+  if [ -z "$dono" ]; then
+    # o script antigo grava o pid logo após o mkdir; vazia e velha = abandonada
+    [ -n "$(find "$TRAVA_ANTIGA" -maxdepth 0 -mmin +1 2>/dev/null)" ] || return 0
+    antiga_remover; return 1
+  fi
+  case " $1 " in *" $dono "*) return 1 ;; esac
+  pid_e_nosso "$dono" && return 1
+  kill -0 "$dono" 2>/dev/null || { antiga_remover; return 1; }
+  return 0
+}
+
+antiga_tomar() {
+  antiga_existe || return 0
+  mkdir "$TRAVA_ANTIGA" 2>/dev/null || return 0
+  echo "$$" > "$TRAVA_ANTIGA/pid"
+  echo "fila-pesada: $CMD_TXT" | cut -c1-160 > "$TRAVA_ANTIGA/cmd"
+}
+
+ha_espera_antiga() {
+  { if [ -n "$SIM" ]; then sim_ou ps; else ps_tudo; fi; } | LC_ALL=C awk -v anc="$1" '
+    BEGIN { n = split(anc, v, " "); for (j = 1; j <= n; j++) acima[v[j]] = 1 }
+    $4 ~ /(^|\/)(bash|sh)$/ && $5 ~ /fila-pesada\.sh$/ && !($1 in acima) { s = 1 }
+    END { exit !s }'
+}
+
+# Se a trava antiga é minha, passa a outro nosso em execução ou solta.
+antiga_soltar() {
+  [ "$(antiga_dono)" = "$$" ] || return 0
+  local b
+  for b in $(em_estado rodando); do
+    if [ "$(sup_pid "$b")" = "$$" ] || ! sup_vivo "$b"; then continue; fi
+    sup_pid "$b" > "$TRAVA_ANTIGA/pid"
+    return 0
+  done
+  antiga_remover
+  ha_espera_antiga "$(ancestrais)" && date +%s > "$DIR/cedeu"
+}
+
+# ---------- custo e registro ----------
+
+custo_da_classe() {
+  case "$1" in
+    leve) echo 410 ;;      # 0,4 GB
+    suite) echo 1741 ;;    # 1,7 GB
+    pesada) echo 3380 ;;   # 3,3 GB
+  esac
+}
+
+# Custo aprendido na coluna $1 do registro com chave $2; vazio se não decide.
+# Ver a regra no cabeçalho. $3 = custo inicial.
+aprendido() {
+  [ -f "$REGISTRO" ] && [ -n "$2" ] || return 0
+  LC_ALL=C awk -F '\t' -v col="$1" -v k="$2" -v ini="$3" '
+    $col == k && $7 > 0 { if ($7 > max) max = $7; if ($9 < 128) n++; if ($9 == 0) bons++ }
+    END { c = max * 1.2; c = (c > int(c)) ? int(c) + 1 : c
+          if (bons >= 3 || (n >= 3 && c > ini)) printf "%d\n", c }' "$REGISTRO"
+}
+
+custo_estimado() { # usa CHAVE, CLASSE e FAMILIA
+  local ini hist
+  ini=$(custo_da_classe "$CLASSE")
+  hist=$(aprendido 2 "$CHAVE" "$ini")
+  [ -n "$hist" ] || hist=$(aprendido 12 "${FAMILIA:-}" "$ini")
+  echo "${hist:-$ini}"
+}
+
+registrar() { # bilhete status
+  local b="$1" t0
+  t0=$(le "$b/inicio") || return 0
+  grava "$b/duracao" "$(( $(date +%s) - t0 ))"
+  local pre=""
+  [ -f "$b/usou_alt" ] && pre=alt_
+  local forcado="" familia=""
+  [ -f "$b/forcado" ] && forcado="forçado: $(le "$b/forcado")"
+  [ -n "$pre" ] || familia=$(le "$b/familia")
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$(date +%Y-%m-%dT%H:%M:%S%z)" "$(le "$b/${pre}chave")" "$(le "$b/${pre}classe")" "$(le "$b/perfil")" \
+    "$(le "$b/worktree")" "$(le "$b/duracao")" "$(le "$b/pico" || echo 0)" \
+    "$(le "$b/custo")" "$2" "$(le "$b/${pre}txt")" "$forcado" "$familia" >> "$REGISTRO"
+  if [ "$(wc -l < "$REGISTRO")" -gt 2000 ]; then
+    tail -n 1500 "$REGISTRO" > "$REGISTRO.tmp" && mv "$REGISTRO.tmp" "$REGISTRO"
+  fi
+}
+
+# Mantém só o fim de cada saída. O comando escreve em modo append, então truncar é seguro.
+aparar_um() {
+  local f="$1" max=$(( SAIDA_MAX_KB * 1024 )) tam
+  tam=$(stat -f %z "$f" 2>/dev/null || echo 0)
+  [ "$tam" -gt "$max" ] || return 0
+  tail -c "$max" "$f" > "$f.tmp" && cat "$f.tmp" > "$f" && : > "$f.cortada"
+  rm -f "$f.tmp"
+}
+aparar() { aparar_um "$1/saida"; aparar_um "$1/erro"; }
+
+# Comando para exibição e registro, sem valores de variáveis nem segredos.
+redigir() {
+  local a saida="" oculta=0 seg='(token|secret|passw|passwd|senha|api[-_]?key|auth|credential|pwd|cookie|bearer|private)'
+  shopt -s nocasematch
+  for a in "$@"; do
+    a=${a//$'\n'/ }; a=${a//$'\t'/ }
+    if [ "$oculta" = 1 ]; then
+      a='***'; oculta=0
+    elif [[ $a == *' '* && ( $a =~ $seg || $a =~ [A-Za-z_][A-Za-z0-9_]*= || $a == *://*@* ) ]]; then
+      a='<texto oculto>'
+    elif [[ $a == *://*@* ]]; then
+      a="${a%%://*}://***@${a##*@}"
+    elif [[ $a =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+      a="${BASH_REMATCH[1]}=***"
+    elif [[ $a == -* && $a =~ $seg ]]; then
+      if [[ $a == *=* ]]; then a="${a%%=*}=***"; else oculta=1; fi
+    elif [[ $a == -u || $a == -H || $a == --header || $a == --user ]]; then
+      oculta=1
+    elif [[ $a =~ ^(sk-|sk_|pk_|ghp_|gho_|github_pat_|xox[bap]-|AKIA|AIza|eyJ) ]]; then
+      a='***'
+    fi
+    saida="$saida${saida:+ }$a"
+  done
+  shopt -u nocasematch
+  printf '%s' "$saida"
+}
+
+# A redação mudaria algum argumento?
+tem_segredo() {
+  local a plano=""
+  for a in "$@"; do
+    a=${a//$'\n'/ }; a=${a//$'\t'/ }
+    plano="$plano${plano:+ }$a"
+  done
+  [ "$(redigir "$@")" != "$plano" ]
+}
+
+# Ferramenta de um comando: FERR (vazio se não reconhecida), TRAB (workers), CFG,
+# SEM_EMIT e ALCANCE: tudo (sem alvo), alvo (só arquivos/pastas específicos) ou
+# outro (filtro ou padrão: tamanho imprevisível, não aprende por ferramenta).
+identificar() {
+  FERR=""; TRAB=auto; CFG=""; SEM_EMIT=""; ALCANCE=tudo
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      *=*|-*) shift; continue ;;
+    esac
+    case "${1##*/}" in
+      npx|bunx|npm|pnpm|yarn|bun|node|env|cross-env|exec|x|run|dlx) shift ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || return 0
+  local nome="${1##*/}" especificos=0 vagos=0
+  nome="${nome%.js}"
+  shift
+  case "$nome" in
+    jest|eslint|prettier|tsc|tsgo) FERR="$nome" ;;
+    vitest) FERR="$nome"; [ "${1:-}" != run ] || shift ;;
+    prisma) [ "${1:-}" = generate ] || return 0; FERR=prisma-generate; shift ;;
+    *) return 0 ;;
+  esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --maxWorkers=*) TRAB="${1#*=}" ;;
+      --maxWorkers|-w) [ "$FERR" != jest ] || { TRAB="${2:-auto}"; shift; } ;;
+      -i|--runInBand) TRAB=1 ;;
+      --config=*|--project=*|--selectProjects=*) CFG="$CFG ${1#*=}" ;;
+      --config|-c|-p|--project|--selectProjects) CFG="$CFG ${2:-}"; shift ;;
+      --coverage) CFG="$CFG coverage" ;;
+      --noEmit) [ "${2:-}" = false ] || SEM_EMIT=1 ;;
+      --max-warnings|--tsBuildInfoFile|--outDir|--rootDir|--outputFile|--coverageDirectory) shift ;;
+      -t|--testNamePattern*|--testPathPattern*|--shard*|--findRelatedTests|--changedSince*|--onlyChanged|-o)
+        vagos=1 ;;
+      -*) ;;
+      *\**|*\{*) vagos=1 ;;
+      *.spec.*|*.test.*|*.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.prisma|*.html|*.scss|*.json|?*/?*/?*) especificos=1 ;;
+      *) vagos=1 ;;
+    esac
+    shift
+  done
+  if [ $vagos = 1 ]; then ALCANCE=outro; elif [ $especificos = 1 ]; then ALCANCE=alvo; fi
+}
+
+classe_inferida() { # usa o que identificar() achou
+  case "$FERR" in
+    prettier|prisma-generate) echo leve; return ;; # picos reais: 48 e 48 MB
+    # só checagem de tipos: picos reais 790 e 870 MB; suite é o dobro do maior
+    tsc|tsgo) [ -z "$SEM_EMIT" ] || { echo suite; return; } ;;
+  esac
+  local tudo="$*"
+  local re='(^|[ /])(tsc|tsgo|gradle|gradlew|webpack)( |$)|(^| )(build|typecheck|type-check|lint)(:[^ ]*)?( |$)|(^|[ /])eslint( [^ ]+)* (\.|src|apps|packages|libs)/?( |$)'
+  if [[ $tudo =~ $re ]]; then echo pesada; else echo suite; fi
+}
+
+gb() { LC_ALL=C awk -v m="$1" 'BEGIN { s = sprintf("%.1f", m / 1024); sub(/\./, ",", s); print s " GB" }'; }
+
+# Sob o mutex. Estados finais: concluido, cancelado, interrompido, reenviar.
+finalizar() { # bilhete estado codigo nota
+  local b="$1"
+  grava "$b/codigo" "$3"
+  [ -n "${4:-}" ] && grava "$b/nota" "$4"
+  grava "$b/fim" "$(date +%s)"
+  aparar "$b"
+  [ "$2" = reenviar ] || registrar "$b" "$3"
+  grava "$b/estado" "$2"
+  rm -f "$b/uso" "$b/remoto"
+  # reenviar ainda pode ser retomado pelo mesmo worktree, então guarda o comando
+  [ "$2" = reenviar ] || rm -f "$b/cmd" "$b/alt"
+}
+
+recolher_interrompidos() {
+  local b nota
+  for b in $(bilhetes); do
+    ler_estado "$b"
+    [ "$E" = rodando ] || continue
+    sup_vivo "$b" && continue
+    grupo_orfao "$b" && continue # processo vivo: mantém vaga e reserva
+    nota="o supervisor morreu durante a execução; o comando não será repetido sozinho"
+    echo "fila-pesada: pedido $(numero "$b") interrompido — $nota" >&2
+    finalizar "$b" interrompido 70 "$nota"
+  done
+}
+
+marcar_reenviar() {
+  local nota
+  if [ -f "$1/sem_disco" ]; then
+    nota="o supervisor morreu antes da vez e o comando tem segredo, por isso não foi gravado: envie o comando de novo"
+  else
+    nota="o supervisor morreu antes da vez e o ambiente não é guardado: retome com 'fila-pesada aguardar $(numero "$1")' a partir de $(le "$1/worktree"), ou envie o comando de novo"
+  fi
+  finalizar "$1" reenviar 69 "$nota"
+  echo "fila-pesada: ATENÇÃO, pedido $(numero "$1") precisa reenviar — $nota" >&2
+  PARA_AVISAR="$PARA_AVISAR $1"
+}
+
+# Sob o mutex. Quem esperava e perdeu o supervisor é marcado para reenviar; os
+# demais ficam em ESPERANDO, em ordem de chegada (cada verificação custa um ps).
+marcar_mortos() {
+  local b
+  ESPERANDO=""
+  for b in $(bilhetes); do
+    ler_estado "$b"
+    [ "$E" = esperando ] || continue
+    if sup_vivo "$b"; then ESPERANDO="$ESPERANDO $b"; else marcar_reenviar "$b"; fi
+  done
+}
+
+# Sob o mutex, em toda chamada da fila.
+manutencao() {
+  local b agora fim
+  agora=$(date +%s)
+  recolher_interrompidos
+  marcar_mortos
+  for b in $(bilhetes); do
+    ler_estado "$b"
+    case "$E" in
+      concluido|cancelado|interrompido|reenviar)
+        fim=""
+        { read -r fim < "$b/fim"; } 2>/dev/null
+        [ -n "$fim" ] || fim=$agora
+        [ $(( agora - fim )) -gt $RETENCAO_SEG ] && rm -rf "${DIR:?}/bilhetes/${b##*/}" ;;
+    esac
+  done
+}
+
+avisar_pendentes() {
+  local b
+  for b in $PARA_AVISAR; do
+    avisar "$b" "Pedido $(numero "$b") precisa ser reenviado: $(le "$b/nota")"
+  done
+  PARA_AVISAR=""
+}
+
+# Memória (MB) somada das árvores das raízes $1, cada processo contado uma vez.
+memoria_das_raizes() {
+  local pids="" r
+  for r in $1; do pids="$pids $(pids_da_arvore "$r" | tr '\n' ' ')"; done
+  case "$pids" in *[0-9]*) ;; *) echo 0; return ;; esac
+  top -l 1 -stats pid,mem 2>/dev/null | LC_ALL=C awk -v lista="$pids" '
+    BEGIN { n = split(lista, a, " "); for (i = 1; i <= n; i++) quero[a[i]] = 1 }
+    $1 ~ /^[0-9]+$/ && ($1 in quero) {
+      v = $2; sub(/[+-]$/, "", v); u = substr(v, length(v)); v += 0
+      if (u == "G") v *= 1024; else if (u == "K") v /= 1024
+      else if (u == "B") v /= 1048576
+      soma += v
+    }
+    END { printf "%d\n", soma }'
+}
+
+# Aplicativos por memória, medidos agora. $1 = falta em MB. Imprime a lista e, na
+# última linha, "SUGESTAO:<o que fechar>". Não fecha nada.
+aplicativos() {
+  local dados
+  dados=$({
+    if [ -n "$SIM" ]; then sim_ou apps_ps; else LC_ALL=C ps -axww -o pid=,ppid=,uid=,args=; fi
+    echo "@@TOP"
+    if [ -n "$SIM" ]; then sim_ou apps_top; else top -l 1 -stats pid,mem 2>/dev/null; fi
+  })
+  printf '%s\n' "$dados" | LC_ALL=C awk -v falta="$1" -v eu="$(id -u)" '
+    function gb(m,   s) { s = sprintf("%.1f", m / 1024); sub(/\./, ",", s); return s " GB" }
+    $1 == "@@TOP" { topo = 1; next }
+    !topo {
+      p = $1; pai[p] = $2; dono[p] = $3
+      a = $0; sub(/^[ ]*[0-9]+[ ]+[0-9]+[ ]+[0-9]+[ ]+/, "", a); args[p] = a
+      b = $4; sub(/.*\//, "", b); sub(/^-/, "", b)
+      app = ""; k = index(a, ".app/")
+      if (a ~ /^\// && k) { app = substr(a, 1, k - 1); sub(/.*\//, "", app) }
+      nome[p] = (app != "" ? app : b); eh_app[p] = (app != "")
+      if (b ~ /^(claude|codex|grok|cursor-agent|opencode|gemini|aider|amp|goose)$/ ||
+          a ~ /claude-code|@anthropic-ai|@openai\/codex|\/\.grok\/|\/\.claude\/local/ ||
+          app ~ /^(Orca|Claude|Codex)$/) agente[p] = 1
+      next
+    }
+    $1 ~ /^[0-9]+$/ {
+      v = $2; sub(/[+-]$/, "", v); u = substr(v, length(v)); v += 0
+      if (u == "G") v *= 1024; else if (u == "K") v /= 1024
+      else if (u == "B") v /= 1048576
+      mem[$1] = v
+    }
+    END {
+      for (p in agente) { x = p; n = 0; while (x > 1 && n++ < 64) { abriga[x] = 1; x = pai[x] } }
+      for (p in args) {
+        x = p; n = 0; sob = 0
+        while (x > 1 && n++ < 64) { if (x in agente) { sob = 1; break }; x = pai[x] }
+        g = sob ? "Orca e agentes" : nome[p]
+        tot[g] += mem[p]
+        if (sob) motivo[g] = "Orca/agente"
+        else if (dono[p] != eu || args[p] ~ /^\/(System|usr|sbin|bin|Library\/Apple)\//) motivo[g] = "sistema"
+        else if (p in abriga) motivo[g] = "abriga agentes"
+        if (eh_app[p]) tem_app[g] = 1
+      }
+      for (g in tot) if (motivo[g] == "" && !(g in tem_app)) motivo[g] = "processo solto, não é aplicativo"
+      n = 0
+      for (g in tot) if (tot[g] >= 1) ordem[++n] = g
+      for (i = 2; i <= n; i++) {
+        g = ordem[i]; j = i - 1
+        while (j > 0 && tot[ordem[j]] < tot[g]) { ordem[j+1] = ordem[j]; j-- }
+        ordem[j+1] = g
+      }
+      print "Aplicativos que mais ocupam memória agora:"
+      for (i = 1; i <= n && i <= 8; i++) {
+        g = ordem[i]
+        printf "  %s  %s%s\n", gb(tot[g]), g, (motivo[g] != "" ? " (não sugerível: " motivo[g] ")" : "")
+      }
+      soma = 0; sozinhos = ""; juntos = ""
+      for (i = 1; i <= n; i++) {
+        g = ordem[i]
+        if (motivo[g] != "" || tot[g] < 100) continue
+        if (tot[g] >= falta) sozinhos = sozinhos (sozinhos != "" ? " ou " : "") g " (" gb(tot[g]) ")"
+        if (soma < falta) { soma += tot[g]; juntos = juntos (juntos != "" ? " + " : "") g " (" gb(tot[g]) ")" }
+      }
+      if (sozinhos != "") { print "Sozinho cobre a falta: " sozinhos; s = sozinhos }
+      else if (soma >= falta && soma > 0) { print "Somados cobrem a falta: " juntos; s = juntos }
+      else if (soma > 0) { print "Nem somando os sugeríveis cobre: " juntos; s = juntos " (não cobre tudo)" }
+      else { print "Não há aplicativo sugerível."; s = "" }
+      print "Parte dessa memória pode estar comprimida ou em swap: o ganho real pode ser menor."
+      print "SUGESTAO:" s
+    }'
+}
+
+como_forcar() { echo "fila-pesada forcar $(numero "$1") \"<o que o owner disse>\""; }
+
+motivo_forcar() { # texto: vazio ou só espaço é uso errado
+  [ -n "${1//[[:space:]]/}" ] || { echo "fila-pesada: forçar exige o que o owner disse" >&2; exit 64; }
+}
+
+# Sob o mutex: marca o bilhete como forçado, guardando o que o owner disse.
+marcar_forcado() { # bilhete texto
+  grava "$1/forcado" "$(limpar_texto "$2")"
+  grava "$1/motivo" "forçado pelo owner, começa em instantes"
+  rm -f "$1/detalhe" "$1/remoto"
+}
+
+# Sob o mutex, antes de o supervisor poder admitir: uma linha com o risco medido.
+risco() { # bilhete
+  local b="$1" r g uso folga=0 n=0 custo antiga=""
+  custo=$(CHAVE=$(le "$b/chave"); CLASSE=$(le "$b/classe"); FAMILIA=$(le "$b/familia"); custo_estimado)
+  for r in $(em_estado rodando); do
+    n=$((n + 1))
+    g=$(le "$r/pgid")
+    uso=0
+    [ -n "$g" ] && uso=$(arvore_mb "$g")
+    [ $(( $(le "$r/custo") - uso )) -gt 0 ] && folga=$(( folga + $(le "$r/custo") - uso ))
+  done
+  [ -d "$TRAVA_ANTIGA" ] && ! pid_e_nosso "$(antiga_dono)" && antiga="; trava da fila antiga com o pid $(antiga_dono)"
+  echo "fila-pesada: pedido $(numero "$b") FORÇADO — risco: precisa de $(gb "$custo"), há $(gb "$(disponivel_mb)") (reservado a outros $(gb $folga)); pressure_level $(pressao); em execução: $n$antiga" >&2
+}
+
+# Sob o mutex, antes de subir o supervisor: diz se cabe e, se não, monta a pergunta.
+avaliar() { # bilhete
+  local b="$1" custo disp folga=0 testes=0 raizes="" r uso g alt falta texto lista sug
+  custo=$(custo_estimado)
+  disp=$(disponivel_mb)
+  for r in $(em_estado rodando); do
+    g=$(le "$r/pgid")
+    uso=0
+    [ -n "$g" ] && uso=$(arvore_mb "$g")
+    [ $(( $(le "$r/custo") - uso )) -gt 0 ] && folga=$(( folga + $(le "$r/custo") - uso ))
+    raizes="$raizes $(sup_pid "$r") $g"
+    testes=$(( testes + uso ))
+  done
+  if [ -n "$SIM" ]; then
+    testes=$(sim_ou testes_mb || echo "$testes")
+  else
+    testes=$(( testes + $(memoria_das_raizes "$(pesados_de_fora "$raizes" "$(ancestrais)")") ))
+  fi
+  if [ $(( disp - folga - custo )) -ge $MARGEM_MB ]; then
+    texto="cabe agora (disponível $(gb "$disp"), custo $(gb "$custo"))"
+  elif [ $(( disp + testes - custo )) -ge $MARGEM_MB ]; then
+    texto="cabe quando os testes atuais terminarem (disponível $(gb "$disp"), testes usando $(gb "$testes"))"
+  else
+    falta=$(( custo + MARGEM_MB - disp - testes ))
+    texto="grande demais para a memória de hoje, faltam $(gb "$falta")"
+  fi
+  if [ -s "$b/alt_chave" ]; then
+    alt=$(CHAVE=$(le "$b/alt_chave"); CLASSE=$(le "$b/alt_classe"); FAMILIA=""; custo_estimado)
+    [ $(( disp - folga - custo )) -lt $MARGEM_MB ] && [ $(( disp - folga - alt )) -ge $MARGEM_MB ] &&
+      texto="$texto; a alternativa cabe agora ($(gb "$alt"))"
+  fi
+  grava "$b/avaliacao" "$texto"
+  echo "fila-pesada: avaliação do pedido $(numero "$b"): $texto" >&2
+  [ -n "${falta:-}" ] || return 0
+  lista=$(aplicativos "$falta")
+  sug=$(printf '%s\n' "$lista" | sed -n 's/^SUGESTAO://p')
+  printf '%s\n' "$lista" | grep -v '^SUGESTAO:' >&2
+  {
+    echo "PERGUNTA PARA O OWNER (leve uma única vez):"
+    echo "Quero rodar '$(le "$b/txt")' em $(le "$b/worktree"), para: $(le "$b/finalidade" || echo "finalidade não informada")."
+    if [ -n "$sug" ]; then
+      echo "Faltam $(gb "$falta") de memória. Você pode fechar $sug?"
+    else
+      echo "Faltam $(gb "$falta") de memória. Você pode liberar memória?"
+    fi
+    echo "O pedido $(numero "$b") segue na fila com ou sem resposta e roda assim que couber; a fila não fecha nada."
+    echo "Se quiser rodar mesmo com o risco, é só mandar: $(como_forcar "$b")"
+  } > "$b/pergunta"
+  cat "$b/pergunta" >&2
+}
+
+# Texto livre do agente: tira valores de atribuições, credenciais em URL e chaves.
+limpar_texto() {
+  printf '%s' "$1" | tr '\n\t' '  ' | LC_ALL=C sed -E \
+    -e 's/([A-Za-z_][A-Za-z0-9_]*)=[^ ]+/\1=***/g' \
+    -e 's#://[^ /@]+@#://***@#g' \
+    -e 's/(sk-|ghp_|gho_|github_pat_|eyJ|AKIA)[A-Za-z0-9_.-]+/***/g' | cut -c1-200
+}
+
+# Sob o mutex: sobe o supervisor com o ambiente de quem chamou, em sessão própria.
+# O ambiente (e o comando com segredo) vai por pipe: o python da Apple acrescenta
+# variáveis, então vale o retrato tirado aqui, funções exportadas inclusive.
+lancar_supervisor() {
+  local b="$1" pid
+  grava "$b/estado" esperando
+  rm -f "$b/fim" "$b/nota" "$b/codigo" "$b/remoto" "$b/motivo" "$b/detalhe"
+  pid=$(umask "$UMASK_ORIG"; {
+    /usr/bin/env -0; printf '\0'
+    [ ! -f "$b/sem_disco" ] || printf '%s\0' "${CARGA[@]}"
+  } | "$PY" -I -c '
+import subprocess, sys
+amb, _, carga = sys.stdin.buffer.read().partition(b"\0\0")
+env = dict(e.split(b"=", 1) for e in amb.split(b"\0") if b"=" in e)
+env[b"FILA_UMASK"] = sys.argv[2].encode()
+log = open(sys.argv[1], "a")
+p = subprocess.Popen(sys.argv[3:], env=env, start_new_session=True,
+                     stdin=subprocess.PIPE if carga else subprocess.DEVNULL, stdout=log, stderr=log)
+print(p.pid, flush=True)
+if carga:
+    p.stdin.write(carga)
+    p.stdin.close()
+' "$b/sup.log" "$UMASK_ORIG" /bin/bash "$EU" __supervisor "$(numero "$b")" "$DIR")
+  printf '%s\n%s\n' "$pid" "$(inicio_de "$pid")" > "$b/sup"
+}
+
+# ---------- admissão ----------
+
+# Conflita com quem já roda? OCUPADOS tem linhas "classe|repositório".
+conflito() { # classe repositório
+  local c r
+  while IFS='|' read -r c r; do
+    [ -n "$c" ] || continue
+    if [ "$1" = pesada ] && [ "$c" = pesada ]; then
+      CONFLITO="já há uma pesada em execução (nunca duas juntas)"; return 0
+    fi
+    if [ "$r" = "$2" ] && { [ "$1" != leve ] || [ "$c" != leve ]; }; then
+      CONFLITO="já há um nosso do mesmo repositório em execução (suite e pesada não dividem repositório)"; return 0
+    fi
+  done <<< "$OCUPADOS"
+  return 1
+}
+
+pressao_permite() { # nível classe nossos_rodando
+  [ "$1" = 1 ] || { [ "$1" = 2 ] && [ "$2" = leve ] && [ "$3" -eq 0 ]; }
+}
+
+# Há quantos segundos o bilhete espera no perfil remoto além do prazo; falha se não passou.
+alem_do_prazo() {
+  local desde prazo
+  desde=$(le "$1/remoto") || return 1
+  prazo=$(sim_ou antifome_seg) || prazo=$ANTIFOME_SEG
+  ALEM=$(( $(date +%s) - desde - prazo ))
+  [ $ALEM -ge 0 ]
+}
+
+guardando() { # janelas alternadas: guarda, libera, guarda...
+  local janela
+  alem_do_prazo "$1" || return 1
+  janela=$(sim_ou guarda_seg) || janela=$GUARDA_SEG
+  [ $(( (ALEM / janela) % 2 )) -eq 0 ]
+}
+
+# Sob o mutex. 0 = admitido; 1 = esperar (MOTIVO preenchido).
+tentar_admitir() { # $1 = meu bilhete, $2 = "agora": não usar amostra
+  local de_amostra="" anc b n=0 folga=0 raizes="" frente="" disp p uso resto eu="$1" geral="" passou c g
+  ADIANTE=""
+  recolher_interrompidos
+  marcar_mortos
+  OCUPADOS=""
+  anc="$(ancestrais) $(le "$eu/anc")"
+  definir_perfil
+  CUSTO=$(custo_estimado)
+  grava "$eu/custo" "$CUSTO"
+  if [ -f "$eu/forcado" ]; then # ordem do owner: nenhum impedimento vale
+    rm -f "$eu/usou_alt"
+    grava "$eu/classe_ef" "$CLASSE"
+    grava "$eu/perfil" "$PERFIL"
+    grava "$eu/estado" rodando
+    antiga_tomar # só se estiver livre; a de outro processo fica como está
+    return 0
+  fi
+  if [ "$PERFIL" != remoto ]; then
+    rm -f "$eu/remoto"
+  elif [ ! -f "$eu/remoto" ]; then
+    grava "$eu/remoto" "$(date +%s)"
+  fi
+  disp=$(disponivel_mb)
+  p=$(pressao)
+  for b in $(em_estado rodando); do
+    n=$((n + 1))
+    g=$(le "$b/pgid")
+    uso=0
+    if [ -n "$g" ]; then
+      if [ -z "${2:-}" ] && amostra_recente "$b"; then uso=$AMOSTRA; de_amostra=1; else uso=$(arvore_mb "$g"); fi
+    fi
+    resto=$(( $(le "$b/custo") - uso ))
+    [ $resto -gt 0 ] && folga=$((folga + resto))
+    raizes="$raizes $(sup_pid "$b") $g"
+    OCUPADOS="$OCUPADOS$(le "$b/classe_ef")|$(le "$b/repo")
+"
+    frente="$frente
+    em execução: $(resumo "$b")"
+  done
+  for b in $ESPERANDO; do
+    [ "$b" = "$eu" ] && break
+    ADIANTE="$ADIANTE $b"
+    frente="$frente
+    esperando: $(resumo "$b")"
+  done
+
+  # o principal não cabe e a alternativa informada cabe: vai a alternativa
+  local classe="$CLASSE" alt
+  rm -f "$eu/usou_alt"
+  if [ -s "$eu/alt_chave" ] && [ $(( disp - CUSTO - folga )) -lt $MARGEM_MB ]; then
+    alt=$(CHAVE=$(le "$eu/alt_chave"); CLASSE=$(le "$eu/alt_classe"); FAMILIA=""; custo_estimado)
+    if [ $(( disp - alt - folga )) -ge $MARGEM_MB ] && pressao_permite "$p" "$(le "$eu/alt_classe")" $n; then
+      grava "$eu/usou_alt" "o principal não cabia (precisava de $(gb $((CUSTO + folga + MARGEM_MB))), havia $(gb "$disp"))"
+      CUSTO=$alt
+      classe=$(le "$eu/alt_classe")
+      grava "$eu/custo" "$CUSTO"
+    fi
+  fi
+  grava "$eu/classe_ef" "$classe"
+
+  # impedimentos que valem para qualquer um da fila
+  if [ $n -ge "$LIMITE" ]; then
+    geral="perfil $PERFIL já com $n em execução (limite $LIMITE)"
+  elif ! pressao_permite "$p" "$classe" $n; then
+    geral="pressure_level $p (suite e pesada exigem 1; no 2 só leve, sem outro nosso rodando; acima, nada)"
+  elif conflito "$classe" "$(le "$eu/repo")"; then
+    geral="$CONFLITO"
+  elif antiga_ocupada "$anc"; then
+    geral="trava da fila antiga com o pid $(antiga_dono)"
+    frente="$frente
+    fila antiga: $(cat "$TRAVA_ANTIGA/cmd" 2>/dev/null | cut -c1-100)"
+  else
+    local fora
+    fora=$(pesados_de_fora "$raizes" "$anc")
+    if [ -n "$fora" ]; then
+      geral="teste/build rodando por fora da fila (pids: ${fora% })"
+    elif [ $n -eq 0 ] && [ -f "$DIR/cedeu" ] &&
+         [ $(( $(date +%s) - $(cat "$DIR/cedeu") )) -lt $CEDER_SEG ] && ha_espera_antiga "$anc"; then
+      geral="cedendo a vez a quem espera na fila antiga"
+    fi
+  fi
+
+  FALTA=$(( CUSTO + folga + MARGEM_MB - disp ))
+  passou=$(passaram "$eu")
+  MOTIVO="$geral"
+  if [ $FALTA -gt 0 ]; then
+    if [ -z "$geral" ] || [ "$passou" -gt 0 ]; then
+      MOTIVO="aguardando memória; já passaram na frente: $passou"
+      [ "$PERFIL" = remoto ] && guardando "$eu" && MOTIVO="$MOTIVO (ninguém mais passa)"
+      [ -n "$geral" ] && MOTIVO="$MOTIVO; agora também: $geral"
+    fi
+  elif [ -z "$geral" ]; then
+    # eu caibo: só cedo a quem está na frente e também cabe, ou guardou a vez
+    local visto=0
+    for b in $ADIANTE; do
+      c=$(le "$b/custo" || echo 0)
+      if [ $(( disp - c - folga )) -ge $MARGEM_MB ] && pressao_permite "$p" "$(le "$b/classe_ef")" $n &&
+         ! conflito "$(le "$b/classe_ef")" "$(le "$b/repo")"; then
+        MOTIVO="há gente na frente (ordem de chegada)"; break
+      fi
+      # só o mais antigo fora do prazo decide, senão as janelas se somariam
+      if [ "$PERFIL" = remoto ] && [ $visto = 0 ] && alem_do_prazo "$b"; then
+        visto=1
+        if guardando "$b"; then
+          MOTIVO="vez guardada para #$(numero "$b"), que aguarda memória há muito tempo no perfil remoto"; break
+        fi
+      fi
+    done
+  fi
+  DETALHE="disponível $(gb "$disp"), preciso de $(gb $((CUSTO + folga + MARGEM_MB))) (custo $(gb "$CUSTO") + margem $(gb $MARGEM_MB) + reserva dos outros $(gb $folga))"
+  [ $FALTA -gt 0 ] && DETALHE="$DETALHE, faltam $(gb "$FALTA")"
+  if [ -n "$MOTIVO" ]; then
+    grava "$eu/motivo" "$MOTIVO"
+    case "$MOTIVO" in
+      aguardando*) grava "$eu/detalhe" "fila-pesada: $MOTIVO; $DETALHE$frente" ;;
+      *) grava "$eu/detalhe" "fila-pesada: aguardando — $MOTIVO; $DETALHE$frente" ;;
+    esac
+    return 1
+  fi
+  # a amostra só recusa: para admitir, refaz a conta (e a alternativa) medindo
+  if [ -n "$de_amostra" ]; then tentar_admitir "$eu" agora; return; fi
+
+  for b in $ADIANTE; do
+    grava "$b/passou" $(( $(passaram "$b") + 1 ))
+  done
+  grava "$eu/perfil" "$PERFIL"
+  grava "$eu/estado" rodando
+  antiga_tomar
+  return 0
+}
+
+# ---------- supervisor ----------
+
+JOB=""
+AMOSTRADOR=""
+DORME=""
+ADIANTE="" # quem esperava na minha frente na última avaliação
+
+encerrar_arvore() { # grupo
+  local pids i=0
+  pids=$(pids_da_arvore "$1" | tr '\n' ' ')
+  kill -TERM -- "-$1" 2>/dev/null
+  # shellcheck disable=SC2086  # lista de pids, um argumento por pid
+  [ -n "$pids" ] && kill -TERM $pids 2>/dev/null
+  while kill -0 -- "-$1" 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+  kill -KILL -- "-$1" 2>/dev/null
+  # shellcheck disable=SC2086
+  [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
+}
+
+parar_amostrador() {
+  [ -n "$AMOSTRADOR" ] && kill -TERM -- "-$AMOSTRADOR" 2>/dev/null
+  AMOSTRADOR=""
+}
+
+amostrar() {
+  local pico=0 m
+  while kill -0 $$ 2>/dev/null; do
+    m=$(arvore_mb "$JOB")
+    # zero também vale: amostra parada mostraria memória que já foi solta
+    if [ -n "$m" ]; then
+      grava "$B/uso" "$m"
+      if [ "$m" -gt "$pico" ]; then pico=$m; grava "$B/pico" "$m"; fi
+    fi
+    aparar "$B"
+    grava "$B/membros" "$(membros_do_grupo "$JOB")"
+    sleep "$AMOSTRA_SEG"
+  done
+}
+
+# Fecha o bilhete, solta as travas e avisa se ninguém estiver olhando.
+encerrar_bilhete() { # estado codigo nota
+  local sozinho=1
+  trap '' INT TERM HUP QUIT
+  [ -n "$DORME" ] && kill "$DORME" 2>/dev/null
+  parar_amostrador
+  travar
+  acompanhado "$B" && sozinho=0
+  antiga_soltar # antes de publicar o resultado: quem acompanha já vê a trava livre
+  finalizar "$B" "$1" "$2" "$3"
+  destravar
+  [ $sozinho = 1 ] && avisar "$B" "Pedido $(numero "$B") terminou: $1, código $2. Veja com: fila-pesada resultado $(numero "$B")"
+  exit 0
+}
+
+# O trap só marca uma flag: no bash 3.2 ele pode rodar dentro de um subshell, e
+# pegar o mutex ali, com o pai já segurando, travava a fila inteira.
+SINAL=""
+
+conferir_fim() { # chamar só fora do mutex
+  if [ -f "$B/cancelar" ]; then
+    [ -n "$JOB" ] && encerrar_arvore "$JOB" 2>/dev/null
+    encerrar_bilhete cancelado 125 "cancelado a pedido"
+  fi
+  [ -n "$SINAL" ] || return 0
+  if [ -n "$JOB" ]; then
+    encerrar_arvore "$JOB" 2>/dev/null
+    encerrar_bilhete interrompido 70 "o supervisor recebeu um sinal durante a execução"
+  fi
+  # ainda esperava (ex.: desligamento): fica na fila para ser retomado
+  [ -n "$DORME" ] && kill "$DORME" 2>/dev/null
+  exit 0
+}
+
+# Dorme até a próxima avaliação. Quem não é o primeiro da fila avalia 3 vezes
+# menos (menos disputa pela trava), mas acorda antes se o pedido for forçado ou
+# se alguém da frente sair da espera. Cancelar e sinais valem a cada intervalo.
+dormir_na_fila() {
+  local i=0 b fatias=1
+  [ -z "$ADIANTE" ] || fatias=3
+  while [ $i -lt $fatias ]; do
+    sleep "$POLL_SEG" & DORME=$!
+    wait "$DORME"
+    DORME=""
+    i=$((i + 1))
+    conferir_fim
+    [ ! -f "$B/forcado" ] || return 0
+    for b in $ADIANTE; do
+      ler_estado "$b"
+      [ "$E" = esperando ] || return 0
+    done
+  done
+}
+
+supervisor() { # N
+  B=$(bilhete "$1")
+  UMASK_ORIG="${FILA_UMASK:-022}"
+  unset FILA_UMASK
+  umask 077
+  trap 'SINAL=1' INT TERM HUP QUIT
+  local cwd args=() a alt_mem="" cmd_mem=()
+  # lê a carga antes do mutex: quem lançou pode estar esperando o pipe esvaziar
+  if [ -f "$B/sem_disco" ]; then
+    IFS= read -r -d '' alt_mem
+    while IFS= read -r -d '' a; do cmd_mem[${#cmd_mem[@]}]="$a"; done
+    exec </dev/null
+  fi
+  travar; destravar # espera quem nos lançou terminar de registrar
+  CLASSE=$(le "$B/classe"); CHAVE=$(le "$B/chave"); WORKTREE=$(le "$B/worktree")
+  CMD_TXT=$(le "$B/txt"); cwd=$(le "$B/cwd")
+  FAMILIA=$(le "$B/familia")
+
+  while :; do
+    conferir_fim
+    [ -d "$WORKTREE" ] && [ -d "$cwd" ] ||
+      encerrar_bilhete cancelado 125 "o worktree ou o diretório do pedido não existe mais: $cwd"
+    travar
+    [ "$(le "$B/estado")" = esperando ] || exit 0
+    if tentar_admitir "$B"; then break; fi
+    destravar
+    avisar_pendentes
+    dormir_na_fila
+  done
+
+  local antes agora_c
+  antes=$(le "$B/commit"); agora_c=$(commit_de "$WORKTREE")
+  grava "$B/commit_exec" "$agora_c"
+  grava "$B/inicio" "$(date +%s)"
+  local rotulo="$CLASSE" cmd_rotulo="$CMD_TXT"
+  if [ -f "$B/usou_alt" ]; then rotulo=$(le "$B/alt_classe"); cmd_rotulo="ALTERNATIVA $(le "$B/alt_txt")"; fi
+  [ -f "$B/forcado" ] && rotulo="$rotulo, FORÇADO pelo owner"
+  grava "$B/vez" "fila-pesada: vez obtida às $(date +%H:%M:%S) (perfil $PERFIL, classe $rotulo, custo $(gb "$CUSTO")); rodando: $cmd_rotulo"
+  destravar
+  [ "$antes" = "$agora_c" ] || grava "$B/mudou" "atenção: o commit mudou de $antes (pedido) para $agora_c (execução)"
+
+  if [ -f "$B/usou_alt" ]; then
+    CLASSE=$(le "$B/alt_classe"); CMD_TXT=$(le "$B/alt_txt")
+    [ -f "$B/sem_disco" ] || alt_mem=$(cat "$B/alt")
+    args=(/bin/bash -c "$alt_mem")
+  elif [ -f "$B/sem_disco" ]; then
+    args=("${cmd_mem[@]}")
+  else
+    while IFS= read -r -d '' a; do args[${#args[@]}]="$a"; done < "$B/cmd"
+  fi
+  set -m # grupo de processos próprio, para medir e encerrar a árvore inteira
+  if [ "$PERFIL" = local ]; then
+    ( cd "$cwd" || { : > "$B/sem_pasta"; exit 126; }; umask "$UMASK_ORIG"; export FILA_PESADA_JOB="$B"; sh -c 'echo $PPID' > "$B/pgid"; exec nice -n 19 "${args[@]}" ) </dev/null >>"$B/saida" 2>>"$B/erro" &
+  else
+    ( cd "$cwd" || { : > "$B/sem_pasta"; exit 126; }; umask "$UMASK_ORIG"; export FILA_PESADA_JOB="$B"; sh -c 'echo $PPID' > "$B/pgid"; exec "${args[@]}" ) </dev/null >>"$B/saida" 2>>"$B/erro" &
+  fi
+  JOB=$!
+  grava "$B/pgid" "$JOB"
+  amostrar </dev/null >/dev/null 2>&1 &
+  AMOSTRADOR=$!
+  set +m
+  avisar_pendentes
+
+  local st
+  while kill -0 "$JOB" 2>/dev/null; do
+    conferir_fim
+    sleep 0.3 & DORME=$!
+    wait "$DORME"
+  done
+  DORME=""
+  wait "$JOB" 2>/dev/null
+  st=$?
+  # a pasta pode sumir entre a checagem do laço e o cd: é cancelamento, não falha
+  [ ! -f "$B/sem_pasta" ] || [ -d "$cwd" ] ||
+    encerrar_bilhete cancelado 125 "o worktree ou o diretório do pedido não existe mais: $cwd"
+  encerrar_bilhete concluido $st ""
+}
+
+# ---------- chamada ----------
+
+PARA_AVISAR=""
+
+mostrar() { # bilhete: imprime o resultado e sai com o código dele
+  local b="$1" e c
+  e=$(le "$b/estado"); c=$(le "$b/codigo" || echo 70)
+  [ -f "$b/saida" ] && cat "$b/saida"
+  [ -f "$b/erro" ] && cat "$b/erro" >&2
+  [ -f "$b/saida.cortada" ] && echo "fila-pesada: stdout cortado, mantidos os últimos $SAIDA_MAX_KB KB" >&2
+  [ -f "$b/erro.cortada" ] && echo "fila-pesada: stderr cortado, mantidos os últimos $SAIDA_MAX_KB KB" >&2
+  [ -f "$b/mudou" ] && echo "fila-pesada: $(cat "$b/mudou")" >&2
+  [ -f "$b/usou_alt" ] &&
+    echo "fila-pesada: rodou a ALTERNATIVA ($(le "$b/alt_txt")) e não o comando principal: $(cat "$b/usou_alt")" >&2
+  if [ "$e" = concluido ]; then
+    echo "fila-pesada: #$(numero "$b") terminou com status $c (commit $(le "$b/commit_exec"), duração $(le "$b/duracao")s, pico $(le "$b/pico" || echo 0) MB)" >&2
+  else
+    echo "fila-pesada: #$(numero "$b") $e — $(le "$b/nota")" >&2
+  fi
+  exit "$c"
+}
+
+posicao() { # "posição P de M"
+  local b i=0 p=0
+  for b in $(em_estado esperando); do
+    i=$((i + 1))
+    [ "$b" = "$1" ] && p=$i
+  done
+  echo "posição $p de $i"
+}
+
+continua() { # bilhete
+  local b="$1" n onde
+  n=$(numero "$b")
+  if [ "$(le "$b/estado")" = rodando ]; then
+    onde="está RODANDO há $(( $(date +%s) - $(le "$b/inicio" || date +%s) ))s"
+    sup_vivo "$b" || onde="$onde, sem supervisor: o processo segue vivo e 'cancelar $n' o encerra"
+  else
+    onde="$(posicao "$b"), motivo: $(le "$b/motivo" || echo "ainda avaliando")"
+  fi
+  echo "fila-pesada: o pedido $n CONTINUA na fila ($onde). Retome com: fila-pesada aguardar $n — não reenvie nem rode por fora." >&2
+  [ "$(le "$b/estado")" != esperando ] || [ -f "$b/forcado" ] ||
+    echo "fila-pesada: só se o owner mandar rodar mesmo assim: $(como_forcar "$b")" >&2
+}
+
+# Retoma (mesmo worktree) ou marca reenviar um bilhete sem supervisor. Sob o mutex.
+reviver_ou_marcar() {
+  local b="$1" e
+  e=$(le "$b/estado")
+  case "$e" in esperando|reenviar) ;; *) return 0 ;; esac
+  sup_vivo "$b" && return 0
+  if { [ -f "$b/cmd" ] || { [ -f "$b/sem_disco" ] && [ ${#CARGA[@]} -gt 0 ]; }; } &&
+     [ "$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)" = "$(le "$b/worktree")" ]; then
+    echo "fila-pesada: retomando o pedido $(numero "$b") com o ambiente desta chamada" >&2
+    anotar_origem "$b"
+    lancar_supervisor "$b"
+  elif [ "$e" = esperando ]; then
+    marcar_reenviar "$b"
+  fi
+}
+
+acompanhar() { # bilhete
+  local b="$1" inicio ultimo="" visto=0 d passo="$POLL_SEG"
+  case "$passo" in 0.*) ;; *) passo=1 ;; esac
+  trap 'rm -f "$b/acompanha.$$"' EXIT
+  # shellcheck disable=SC2064
+  trap "echo 'fila-pesada: acompanhamento encerrado; o pedido $(numero "$b") CONTINUA na fila. Retome com: fila-pesada aguardar $(numero "$b")' >&2; exit 130" INT TERM HUP
+  inicio_de $$ > "$b/acompanha.$$"
+  inicio=$(date +%s)
+  while :; do
+    case "$(le "$b/estado")" in
+      concluido|cancelado|interrompido|reenviar)
+        if [ $visto = 0 ] && [ -f "$b/vez" ]; then cat "$b/vez" >&2; fi
+        mostrar "$b" ;;
+      rodando)
+        if [ $visto = 0 ] && [ -f "$b/vez" ]; then cat "$b/vez" >&2; visto=1; fi ;;
+      esperando)
+        d=$(le "$b/motivo")
+        if [ -n "$d" ] && [ "$d" != "$ultimo" ]; then le "$b/detalhe" >&2; ultimo="$d"; fi ;;
+      '') echo "fila-pesada: o bilhete sumiu" >&2; exit 66 ;;
+    esac
+    if ! sup_vivo "$b"; then
+      travar
+      recolher_interrompidos
+      reviver_ou_marcar "$b"
+      destravar
+      avisar_pendentes
+      # órfão ainda rodando: segue acompanhando
+      [ "$(le "$b/estado")" = rodando ] || continue
+    fi
+    if [ $(( $(date +%s) - inicio )) -ge "$ACOMPANHAR_SEG" ]; then
+      # sob o mutex: ou o resultado já saiu, ou o supervisor verá que ninguém acompanha
+      travar
+      case "$(le "$b/estado")" in
+        esperando|rodando) rm -f "$b/acompanha.$$"; destravar; continua "$b"; exit 75 ;;
+      esac
+      destravar
+      continue
+    fi
+    sleep "$passo"
+  done
+}
+
+submeter() {
+  local classe="" finalidade="" alt="" alt_classe="" forcar=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --classe) [ $# -ge 2 ] || uso; classe="$2"; shift 2 ;;
+      --classe=*) classe="${1#*=}"; shift ;;
+      --forcar) [ $# -ge 2 ] || uso; motivo_forcar "$2"; forcar="$2"; shift 2 ;;
+      --forcar=*) forcar="${1#*=}"; motivo_forcar "$forcar"; shift ;;
+      --finalidade) [ $# -ge 2 ] || uso; finalidade="$2"; shift 2 ;;
+      --finalidade=*) finalidade="${1#*=}"; shift ;;
+      --alternativa) [ $# -ge 2 ] || uso; alt="$2"; shift 2 ;;
+      --alternativa=*) alt="${1#*=}"; shift ;;
+      --alternativa-classe) [ $# -ge 2 ] || uso; alt_classe="$2"; shift 2 ;;
+      --alternativa-classe=*) alt_classe="${1#*=}"; shift ;;
+      --) shift; break ;;
+      -*) uso ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || uso
+  case "$classe" in ''|leve|suite|pesada) ;; *) uso ;; esac
+  case "$alt_classe" in ''|leve|suite|pesada) ;; *) uso ;; esac
+  # a classe da alternativa é obrigatória: inferir subestimaria ou anularia o ganho
+  if [ -n "$alt$alt_classe" ]; then [ -n "$alt" ] && [ -n "$alt_classe" ] || uso; fi
+
+  # Chamado por cima da fila antiga: tira o invólucro (senão uma espera a outra).
+  case "${1##*/}" in
+    fila-pesada.sh) shift ;;
+    bash|sh) case "${2:-}" in */fila-pesada.sh|fila-pesada.sh) shift 2 ;; esac ;;
+  esac
+  [ $# -gt 0 ] || uso
+
+  # Chamado de dentro de um comando já admitido: roda direto, sem nova vaga.
+  if aninhada; then umask "$UMASK_ORIG"; exec "$@"; fi
+
+  local worktree cwd chave b n alvo=""
+  identificar "$@"
+  CLASSE="${classe:-$(classe_inferida "$@")}"
+  worktree=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+  cwd=$(pwd -P)
+  local rel amb alt_chave="" secreto=""
+  rel=${cwd#"$worktree"} # o mesmo comando em apps diferentes tem custo diferente
+  chave=$(printf '%s\0' "$worktree" "$rel" "$@" | shasum -a 256 | cut -c1-16)
+  [ -z "$alt" ] || alt_chave=$(printf '%s\0' "$worktree" "$rel" "$alt" | shasum -a 256 | cut -c1-16)
+  amb=$(hash_ambiente)
+  if tem_segredo "$@"; then secreto=1; fi
+  if [ -n "$alt" ]; then
+    set -f
+    # shellcheck disable=SC2086  # também confere palavra por palavra
+    if tem_segredo "$alt" || tem_segredo $alt; then secreto=1; fi
+    set +f
+  fi
+  [ -z "$secreto" ] || CARGA=("$alt" "$@")
+
+  travar
+  # junta a um pedido igual que ainda não começou
+  for b in $(bilhetes); do
+    ler_estado "$b"
+    case "$E" in esperando|reenviar) ;; *) continue ;; esac
+    [ "$(le "$b/chave")" = "$chave" ] && [ "$(le "$b/cwd")" = "$cwd" ] &&
+      [ "$(le "$b/classe")" = "$CLASSE" ] && { [ -f "$b/cmd" ] || [ -f "$b/sem_disco" ]; } &&
+      [ -n "$amb" ] && [ "$(le "$b/amb")" = "$amb" ] &&
+      [ "$(le "$b/alt_chave")" = "$alt_chave" ] && { alvo="$b"; break; }
+  done
+  if [ -n "$alvo" ]; then
+    echo "fila-pesada: já havia o pedido $(numero "$alvo") igual esperando; juntei a ele" >&2
+    anotar_origem "$alvo"
+    [ -z "$forcar" ] || marcar_forcado "$alvo" "$forcar"
+    reviver_ou_marcar "$alvo"
+    [ -z "$forcar" ] || risco "$alvo"
+  else
+    n=$(( $(le "$DIR/seq" || echo 0) + 1 ))
+    echo "$n" > "$DIR/seq"
+    alvo=$(bilhete "$n")
+    mkdir -p "$alvo"
+    if [ -n "$secreto" ]; then
+      : > "$alvo/sem_disco"
+    else
+      printf '%s\0' "$@" > "$alvo/cmd"
+      chmod 600 "$alvo/cmd"
+    fi
+    grava "$alvo/amb" "$amb"
+    local repositorio
+    repositorio=$(repo_de "$cwd" "$worktree")
+    grava "$alvo/repo" "$repositorio"
+    FAMILIA=""
+    if [ -n "$FERR" ] && [ "$ALCANCE" != outro ]; then
+      FAMILIA=$(printf '%s\0' "$repositorio" "$rel" "$FERR" "$TRAB" "$ALCANCE" "$CFG" | shasum -a 256 | cut -c1-16)
+      grava "$alvo/familia" "$FAMILIA"
+    fi
+    : > "$alvo/saida"
+    : > "$alvo/erro"
+    grava "$alvo/classe" "$CLASSE"
+    grava "$alvo/chave" "$chave"
+    grava "$alvo/worktree" "$worktree"
+    grava "$alvo/cwd" "$cwd"
+    grava "$alvo/txt" "$(redigir "$@" | cut -c1-200)"
+    grava "$alvo/commit" "$(commit_de "$worktree")"
+    grava "$alvo/anc" "$(ancestrais)"
+    anotar_origem "$alvo"
+    [ -n "$finalidade" ] && grava "$alvo/finalidade" "$(limpar_texto "$finalidade")"
+    if [ -n "$alt" ]; then
+      [ -n "$secreto" ] || printf '%s\n' "$alt" > "$alvo/alt"
+      grava "$alvo/alt_classe" "$alt_classe"
+      grava "$alvo/alt_chave" "$alt_chave"
+      set -f
+      # shellcheck disable=SC2086  # separa em palavras para redigir
+      grava "$alvo/alt_txt" "$(redigir $alt | cut -c1-200)"
+      set +f
+    fi
+    CHAVE="$chave"
+    # supervisor antes da avaliação (ele espera o mutex): cortar a chamada não perde o pedido
+    [ -z "$forcar" ] || marcar_forcado "$alvo" "$forcar"
+    lancar_supervisor "$alvo"
+    if [ -n "$forcar" ]; then risco "$alvo"; else avaliar "$alvo"; fi
+    echo "fila-pesada: pedido $n registrado" >&2
+  fi
+  manutencao
+  destravar
+  avisar_pendentes
+  acompanhar "$alvo"
+}
+
+# Sob o mutex: força um bilhete que ainda não começou. Não duplica nem reenvia.
+forcar_bilhete() { # bilhete texto
+  local b="$1" n e
+  n=$(numero "$b")
+  e=$(le "$b/estado")
+  case "$e" in
+    esperando|reenviar) ;;
+    *) destravar; echo "fila-pesada: pedido $n já está $e: nada a forçar" >&2; exit 0 ;;
+  esac
+  marcar_forcado "$b" "$2"
+  reviver_ou_marcar "$b"
+  if [ "$(le "$b/estado")" != esperando ]; then
+    rm -f "$b/forcado"
+    destravar; avisar_pendentes
+    echo "fila-pesada: não dá para forçar o pedido $n daqui: $(le "$b/nota"). Envie o comando com --forcar." >&2
+    exit 69
+  fi
+  risco "$b"
+}
+
+# aguardar, forcar, resultado e cancelar
+sobre_bilhete() { # verbo N [texto]
+  local verbo="$1" b g
+  case "${2:-}" in ''|*[!0-9]*) uso ;; esac
+  b=$(bilhete "$2")
+  travar
+  [ -f "$b/estado" ] || { destravar; echo "fila-pesada: pedido $2 não existe" >&2; exit 66; }
+  [ "$verbo" = aguardar ] && { recolher_interrompidos; reviver_ou_marcar "$b"; }
+  [ "$verbo" = forcar ] && { recolher_interrompidos; forcar_bilhete "$b" "$3"; }
+  manutencao
+  destravar
+  avisar_pendentes
+  [ -f "$b/estado" ] || { echo "fila-pesada: pedido $2 já foi limpo" >&2; exit 66; }
+  case "$verbo" in
+    aguardar|forcar) acompanhar "$b" ;;
+    resultado)
+      case "$(le "$b/estado")" in
+        esperando|rodando) continua "$b"; exit 75 ;;
+        *) mostrar "$b" ;;
+      esac ;;
+    cancelar) cancelar "$b" ;;
+  esac
+}
+
+cancelar() {
+  local b="$1" g i=0 n
+  n=$(numero "$b")
+  case "$(le "$b/estado")" in
+    esperando|rodando)
+      if ! sup_vivo "$b"; then
+        travar
+        if grupo_orfao "$b"; then
+          g=$(le "$b/pgid")
+          encerrar_arvore "$g"
+          echo "fila-pesada: encerrei o grupo órfão $g do pedido $n" >&2
+        fi
+        finalizar "$b" cancelado 125 "cancelado a pedido"
+        destravar
+        return 0
+      fi
+      : > "$b/cancelar"
+      kill -TERM "$(sup_pid "$b")" 2>/dev/null
+      while [ $i -lt 75 ]; do
+        case "$(le "$b/estado")" in esperando|rodando) sleep 0.2; i=$((i + 1)) ;; *) break ;; esac
+      done
+      case "$(le "$b/estado")" in
+        cancelado) echo "fila-pesada: pedido $n cancelado" >&2 ;;
+        *) echo "fila-pesada: pedido $n ainda em $(le "$b/estado"); confira com status" >&2; exit 1 ;;
+      esac ;;
+    reenviar)
+      travar; finalizar "$b" cancelado 125 "cancelado a pedido"; destravar
+      echo "fila-pesada: pedido $n cancelado" >&2 ;;
+    *) echo "fila-pesada: pedido $n já está $(le "$b/estado")" >&2 ;;
+  esac
+}
+
+# ---------- status ----------
+
+# Sob o mutex: quem roda, quem espera, o que há por fora e o que encerrou.
+fila_agora() { # ancestrais
+  local b raizes="" n g motivo fora fins=()
+  echo "em execução:"
+  n=0
+  for b in $(em_estado rodando); do
+    n=1
+    g=$(le "$b/pgid")
+    raizes="$raizes $g $(sup_pid "$b")"
+    echo "  $(resumo "$b")"
+    [ -f "$b/forcado" ] && echo "    forçado pelo owner: $(le "$b/forcado")"
+    [ -f "$b/finalidade" ] && echo "    finalidade: $(le "$b/finalidade")"
+    sup_vivo "$b" || echo "    sem supervisor; o processo segue vivo (cancelar $(numero "$b") encerra)"
+    [ -f "$b/usou_alt" ] && echo "    rodando a ALTERNATIVA: $(le "$b/alt_txt")"
+    echo "    reservado $(gb "$(le "$b/custo")"), usando $(gb "$(le "$b/uso" || echo 0)"), há $(( $(date +%s) - $(le "$b/inicio" || date +%s) ))s"
+  done
+  [ $n = 0 ] && echo "  (nada)"
+  echo "esperando:"
+  n=0
+  for b in $(em_estado esperando); do
+    n=1
+    motivo=$(le "$b/motivo")
+    case "$motivo" in
+      'aguardando memória'*) motivo="aguardando memória; já passaram na frente: $(passaram "$b")" ;;
+    esac
+    echo "  $(resumo "$b")"
+    [ -f "$b/forcado" ] && echo "    forçado pelo owner: $(le "$b/forcado")"
+    [ -f "$b/finalidade" ] && echo "    finalidade: $(le "$b/finalidade")"
+    [ -s "$b/alt_chave" ] && echo "    alternativa ($(le "$b/alt_classe")): $(le "$b/alt_txt")"
+    [ -f "$b/avaliacao" ] && echo "    na entrada: $(le "$b/avaliacao")"
+    [ -n "$motivo" ] && echo "    $motivo"
+  done
+  [ $n = 0 ] && echo "  (ninguém)"
+  if [ -d "$TRAVA_ANTIGA" ] && ! pid_e_nosso "$(antiga_dono)"; then
+    echo "trava da fila antiga: pid $(antiga_dono) $(cat "$TRAVA_ANTIGA/cmd" 2>/dev/null | cut -c1-100)"
+  fi
+  fora=$(pesados_de_fora "$raizes" "$1")
+  [ -n "$fora" ] && echo "teste/build por fora da fila (pids): $fora"
+  echo "últimos bilhetes encerrados:"
+  for b in $(bilhetes); do
+    ler_estado "$b"
+    case "$E" in esperando|rodando) continue ;; esac
+    fins[${#fins[@]}]="$b"
+  done
+  n=$(( ${#fins[@]} > 5 ? ${#fins[@]} - 5 : 0 ))
+  while [ $n -lt ${#fins[@]} ]; do
+    b=${fins[$n]}
+    echo "  $(le "$b/estado") $(le "$b/codigo") $(resumo "$b")"
+    n=$((n + 1))
+  done
+}
+
+status() {
+  local anc fila
+  # medições e impressão fora da trava: não seguram a fila nem um leitor lento
+  definir_perfil
+  anc=$(ancestrais)
+  echo "perfil: $PERFIL (ocioso ${OCIOSO}s), até $LIMITE por vez"
+  echo "memória disponível: $(gb "$(disponivel_mb)"), pressure_level $(pressao), margem $(gb $MARGEM_MB)"
+  travar
+  manutencao
+  fila=$(fila_agora "$anc")
+  destravar
+  printf '%s\n' "$fila"
+  avisar_pendentes
+  echo "últimos picos (data, pico MB, duração s, status, comando):"
+  if [ -s "$REGISTRO" ]; then
+    tail -n 5 "$REGISTRO" | LC_ALL=C awk -F '\t' '{ printf "  %s  %s MB  %ss  %s  %s\n", $1, $7, $6, $9, $10 }'
+  else
+    echo "  (sem registros)"
+  fi
+}
+
+[ "$(uname -s)" = Darwin ] || { echo "fila-pesada: só macOS" >&2; exit 69; }
+case "$0" in /*) EU="$0" ;; *) EU="$PWD/$0" ;; esac
+
+if [ "${1:-}" = __supervisor ]; then
+  [ $# -eq 3 ] || uso
+  DIR="$3"
+  REGISTRO="$DIR/registro.tsv"
+  supervisor "$2" # sempre termina por exit
+fi
+
+UMASK_ORIG=$(umask)
+umask 077
+preparar_estado
+case "${1:-}" in
+  status) status ;;
+  aguardar|resultado|cancelar) sobre_bilhete "$1" "${2:-}" ;;
+  forcar) [ $# -eq 3 ] || uso; motivo_forcar "$3"; sobre_bilhete forcar "$2" "$3" ;;
+  *) submeter "$@" ;;
+esac

@@ -129,6 +129,11 @@ link "$DOTFILES_DIR/git/gitconfig" "$HOME/.gitconfig"
 mkdir -p "$HOME/.claude"
 link "$DOTFILES_DIR/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
 
+# Regras comuns a todos os agentes — fonte única em agents/AGENTS.md.
+link "$DOTFILES_DIR/agents/AGENTS.md" "$HOME/.claude/AGENTS.md"
+[[ -d "$HOME/.codex" ]] && link "$DOTFILES_DIR/agents/AGENTS.md" "$HOME/.codex/AGENTS.md"
+[[ -d "$HOME/.grok" ]] && link "$DOTFILES_DIR/agents/AGENTS.md" "$HOME/.grok/AGENTS.md"
+
 # Claude Code — settings.json (theme, attribution, etc. — vale em todos os projetos)
 link "$DOTFILES_DIR/claude/settings.json" "$HOME/.claude/settings.json"
 
@@ -145,6 +150,15 @@ if [[ -d "$DOTFILES_DIR/claude/skills" ]]; then
   for skill in "$DOTFILES_DIR"/claude/skills/*; do
     [[ -e $skill ]] || continue
     link "$skill" "$HOME/.claude/skills/$(basename "$skill")"
+  done
+fi
+
+# Claude Code — CLIs auxiliares de claude/bin
+if [[ -d "$DOTFILES_DIR/claude/bin" ]]; then
+  mkdir -p "$HOME/.local/bin"
+  for bin in "$DOTFILES_DIR"/claude/bin/*; do
+    [[ -e $bin ]] || continue
+    link "$bin" "$HOME/.local/bin/$(basename "$bin")"
   done
 fi
 
